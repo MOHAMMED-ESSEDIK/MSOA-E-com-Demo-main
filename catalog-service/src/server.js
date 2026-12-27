@@ -1,11 +1,9 @@
 import "dotenv/config";
-import express from "express";
-import cors from "cors";
 
 import { connectDB, closeDB } from "./config/database.js";
-import productRoutes from "./routes/productRoutes.js";
+import { createApp } from "./app.js";
+import { startMtlsServer } from "./mtls.js";
 
-const app = express();
 const PORT = Number.parseInt(process.env.PORT ?? "8082", 10);
 const HOST = process.env.HOST ?? "0.0.0.0";
 const FRONTEND_ORIGIN = process.env.FRONTEND_ORIGIN ?? "http://localhost:5173";
@@ -14,73 +12,61 @@ if (!Number.isInteger(PORT) || PORT < 1 || PORT > 65535) {
   throw new Error(`Invalid PORT value: ${process.env.PORT}`);
 }
 
-app.use(cors({ origin: FRONTEND_ORIGIN }));
-app.use(express.json());
+const app = createApp({ port: PORT, frontendOrigin: FRONTEND_ORIGIN });
 
-app.get("/", (req, res) => {
-  res.status(200).json({
-    service: "catalog",
-    status: "running",
-    port: PORT
-  });
-});
+let server;
+let mtlsServer;
+let shuttingDown = false;
 
-// Contract endpoints: Catalog intentionally has no /api prefix.
-app.use("/products", productRoutes);
+async function shutdown(signal) {
+  if (shuttingDown) return;
+  shuttingDown = true;
+  console.log(`${signal} received. Shutting down Catalog...`);
 
-app.use((req, res) => {
-  res.status(404).json({
-    message: `Route not found: ${req.method} ${req.originalUrl}`,
-    status: 404
-  });
-});
-
-app.use((error, req, res, next) => {
-  if (res.headersSent) return next(error);
-
-  if (error.type === "entity.parse.failed") {
-    return res.status(400).json({
-      message: "Invalid JSON body.",
-      status: 400
-    });
+  try {
+    mtlsServer?.close();
+    if (server) {
+      await new Promise((resolve, reject) => {
+        server.close(error => error ? reject(error) : resolve());
+      });
+    }
+  } catch (error) {
+    console.error("HTTP server shutdown error:", error);
   }
 
-  console.error("Unhandled Catalog error:", error);
-  return res.status(500).json({
-    message: "Internal server error.",
-    status: 500
-  });
-});
+  try {
+    await closeDB();
+    process.exitCode = 0;
+  } catch (error) {
+    console.error("MongoDB shutdown error:", error);
+    process.exitCode = 1;
+  }
+}
 
 try {
-  connectDB();
-  const server = app.listen(PORT, HOST, () => {
+  // Do not accept HTTP requests until MongoDB and its required index are ready.
+  await connectDB();
+
+  server = app.listen(PORT, HOST, () => {
     console.log(`Catalog Service listening on http://${HOST}:${PORT}`);
-    console.log("Endpoints: GET /products, GET /products/:id");
+    console.log("Public: GET /products, GET /products/:id");
+    console.log("Protected: GET /products/mine, POST /products, PATCH /products/:id");
   });
 
-  server.on("error", (error) => {
+  server.on("error", async error => {
     console.error("Catalog HTTP server failed:", error);
-    closeDB();
+    await closeDB().catch(closeError => {
+      console.error("MongoDB close failed:", closeError);
+    });
     process.exit(1);
   });
 
-  const shutdown = (signal) => {
-    console.log(`${signal} received. Shutting down Catalog...`);
-    server.close(() => {
-      closeDB();
-      process.exit(0);
-    });
-  };
+  if (process.env.MTLS_ENABLED === "true") mtlsServer = startMtlsServer(HOST);
 
-  process.once("SIGTERM", () => shutdown("SIGTERM"));
-  process.once("SIGINT", () => shutdown("SIGINT"));
+  process.once("SIGTERM", () => void shutdown("SIGTERM"));
+  process.once("SIGINT", () => void shutdown("SIGINT"));
 } catch (error) {
   console.error("Catalog startup failed:", error);
-  try {
-    closeDB();
-  } catch {
-    // Database may not have opened successfully.
-  }
+  await closeDB().catch(() => {});
   process.exit(1);
 }

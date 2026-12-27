@@ -1,38 +1,78 @@
-import { DatabaseSync } from "node:sqlite";
-import { mkdirSync } from "node:fs";
-import { dirname } from "node:path";
+import { MongoClient } from "mongodb";
+import dotenv from "dotenv";
 import { fileURLToPath } from "node:url";
 
-// Store the Catalog database inside catalog-service/data/catalog.db.
-// This path is independent from the terminal's current working directory.
-const databasePath = fileURLToPath(
-  new URL("../../data/catalog.db", import.meta.url)
-);
+// Load the local MongoDB credentials file when running directly on Fedora.
+// In Docker/Kubernetes, environment variables or MONGODB_URI can be injected.
+const mongoEnvPath = fileURLToPath(new URL("../../.env.mongo", import.meta.url));
+dotenv.config({ path: mongoEnvPath, override: false, quiet: true });
 
-mkdirSync(dirname(databasePath), { recursive: true });
+const databaseName = process.env.MONGODB_DATABASE ?? "catalog_db";
+const mongoHost = process.env.MONGODB_HOST ?? "127.0.0.1";
+const mongoPort = process.env.MONGODB_PORT ?? "27017";
 
-const db = new DatabaseSync(databasePath);
+function buildMongoUri() {
+  if (process.env.MONGODB_URI) {
+    return process.env.MONGODB_URI;
+  }
 
-db.exec(`
-  PRAGMA foreign_keys = ON;
+  const username = process.env.MONGO_CATALOG_USERNAME;
+  const password = process.env.MONGO_CATALOG_PASSWORD;
 
-  CREATE TABLE IF NOT EXISTS products (
-    id INTEGER PRIMARY KEY,
-    name TEXT NOT NULL,
-    category TEXT NOT NULL,
-    price REAL NOT NULL CHECK (price >= 0),
-    image TEXT NOT NULL DEFAULT '',
-    description TEXT NOT NULL DEFAULT ''
+  if (!username || !password) {
+    throw new Error(
+      "MongoDB credentials are missing. Set MONGODB_URI or " +
+      "MONGO_CATALOG_USERNAME and MONGO_CATALOG_PASSWORD."
+    );
+  }
+
+  const safeUsername = encodeURIComponent(username);
+  const safePassword = encodeURIComponent(password);
+  const safeDatabase = encodeURIComponent(databaseName);
+
+  return (
+    `mongodb://${safeUsername}:${safePassword}@${mongoHost}:${mongoPort}/` +
+    `${safeDatabase}?authSource=${safeDatabase}`
   );
-`);
-
-export function connectDB() {
-  db.prepare("SELECT 1").get();
-  console.log(`SQLite connected: ${databasePath}`);
 }
 
-export function closeDB() {
-  db.close();
+const client = new MongoClient(buildMongoUri(), {
+  serverSelectionTimeoutMS: 10000,
+  maxPoolSize: Number(process.env.MONGODB_MAX_POOL_SIZE ?? 20)
+});
+
+let database = null;
+let productsCollection = null;
+
+export async function connectDB() {
+  if (database) return database;
+
+  await client.connect();
+  database = client.db(databaseName);
+  productsCollection = database.collection("products");
+
+  // Product IDs are part of the existing API contract and must remain unique.
+  await productsCollection.createIndex({ id: 1 }, { unique: true });
+
+  console.log(`MongoDB connected: ${databaseName}`);
+  return database;
 }
 
-export default db;
+export function getProductsCollection() {
+  if (!productsCollection) {
+    throw new Error("MongoDB is not connected. Call connectDB() first.");
+  }
+
+  return productsCollection;
+}
+
+export async function closeDB() {
+  if (!database) return;
+
+  await client.close();
+  database = null;
+  productsCollection = null;
+  console.log("MongoDB connection closed.");
+}
+
+export default client;
